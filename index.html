@@ -213,7 +213,7 @@ const procCv = document.createElement('canvas');
 function detect(source, sw, sh) {
   PH = Math.max(40, Math.round(PW * sh / sw));
   if (procCv.width !== PW || procCv.height !== PH) {
-    procCv.width = PW; procCv.height = PH; bgModel = null; prevLum = null;
+    procCv.width = PW; procCv.height = PH; bgModel = null; prevLum = null; tracks = [];
   }
   const pc = procCv.getContext('2d', { willReadFrequently: true });
   pc.drawImage(source, 0, 0, PW, PH);
@@ -235,18 +235,31 @@ function detect(source, sw, sh) {
       const motion = Math.abs(lum[i] - prevLum[i]);
       const edge = Math.abs(lum[i + 1] - lum[i - 1]) + Math.abs(lum[i + PW] - lum[i - PW]);
       // moving / changed object pixels, plus strong texture edges lower in frame
-      if (bgDiff > sensT || motion > sensT * 0.8 ||
-          (edge > sensT * 1.9 && y > PH * 0.34)) mask[i] = 1;
+      // changed/moving pixels only; texture edges count only when the pixel
+      // also differs from the background model, so a static scene stays clean
+      // motion-dominant: background difference alone needs to be strong,
+      // otherwise a moving subject leaves a ghost trail box behind it
+      if (motion > sensT * 0.7 || bgDiff > sensT * 1.7 ||
+          (edge > sensT * 2.4 && bgDiff > sensT * 0.8 && y > PH * 0.34)) mask[i] = 1;
     }
   }
-  // slow background adaptation (static scene fades out of the mask)
-  for (let i = 0; i < n; i++) bgModel[i] += (lum[i] - bgModel[i]) * 0.012;
+  // speckle cleanup: a mask pixel needs neighbour support
+  const clean = new Uint8Array(n);
+  for (let y = 1; y < PH - 1; y++) for (let x = 1; x < PW - 1; x++) {
+    const i = y * PW + x;
+    if (!mask[i]) continue;
+    const nb = mask[i-1] + mask[i+1] + mask[i-PW] + mask[i+PW];
+    if (nb >= 3) clean[i] = 1;
+  }
+  mask.set(clean);
+  // background adaptation (static scene fades out of the mask)
+  for (let i = 0; i < n; i++) bgModel[i] += (lum[i] - bgModel[i]) * 0.025;
   prevLum = lum;
 
   // connected components -> bounding boxes
   const seen = new Uint8Array(n), stack = [];
   const boxes = [];
-  const minArea = 6 - state.dens * 0.05;             // density lowers the floor
+  const minArea = 26 - state.dens * 0.15;            // raised floor: 26..11 px
   for (let s = 0; s < n; s++) {
     if (!mask[s] || seen[s]) continue;
     let minX = PW, maxX = 0, minY = PH, maxY = 0, area = 0;
@@ -262,57 +275,121 @@ function detect(source, sw, sh) {
       if (y < PH - 1 && mask[i + PW] && !seen[i + PW]) { seen[i + PW] = 1; stack.push(i + PW); }
     }
     const bw = maxX - minX + 1, bh = maxY - minY + 1;
-    if (area >= minArea && bw >= 2 && bh >= 2 && bw < PW * 0.92 && bh < PH * 0.92) {
+    if (area >= minArea && area / (bw * bh) > 0.10 && bw >= 3 && bh >= 3 && bw < PW * 0.92 && bh < PH * 0.92) {
       boxes.push({ x: minX / PW, y: minY / PH, w: bw / PW, h: bh / PH, area });
     }
   }
   boxes.sort((a, b) => b.area - a.area);
-  const cap = Math.round(14 + state.dens * 0.75);    // 14..89 boxes
-  return boxes.slice(0, cap);
+  // merge overlapping detections into one box
+  const merged = [];
+  for (const b of boxes) {
+    let hit = null;
+    for (const m of merged) {
+      const ix = Math.max(0, Math.min(b.x + b.w, m.x + m.w) - Math.max(b.x, m.x));
+      const iy = Math.max(0, Math.min(b.y + b.h, m.y + m.h) - Math.max(b.y, m.y));
+      const inter = ix * iy, union = b.w * b.h + m.w * m.h - inter;
+      if (union > 0 && inter / union > 0.05) { hit = m; break; }
+    }
+    if (hit) {
+      const x1 = Math.min(hit.x, b.x), y1 = Math.min(hit.y, b.y);
+      const x2 = Math.max(hit.x + hit.w, b.x + b.w), y2 = Math.max(hit.y + hit.h, b.y + b.h);
+      hit.x = x1; hit.y = y1; hit.w = x2 - x1; hit.h = y2 - y1;
+      hit.area += b.area;
+    } else merged.push({ ...b });
+  }
+  merged.sort((a, b) => b.area - a.area);
+  return merged.slice(0, 24);
 }
 
-/* split big blobs into clustered sub-boxes, like the reference */
-function expandBoxes(boxes, t) {
-  const out = [];
-  for (const b of boxes) {
-    out.push(b);
-    const sub = b.area > 260 ? 9 : b.area > 120 ? 7 : b.area > 45 ? 4 : b.area > 18 ? 2 : 0;
-    const seed = Math.floor(b.x * 997 + b.y * 613);
-    for (let k = 0; k < sub; k++) {
-      const r1 = hash2(seed, k * 3 + 1), r2 = hash2(seed, k * 3 + 2), r3 = hash2(seed, k * 3 + 3);
-      // sub-boxes flicker in and out on a slow cycle
-      if (hash2(seed + k, Math.floor(t / 420)) < 0.22) continue;
-      const sw = b.w * (0.22 + r3 * 0.4), sh = b.h * (0.18 + r1 * 0.38);
-      out.push({
-        x: b.x + r1 * Math.max(0, b.w - sw), y: b.y + r2 * Math.max(0, b.h - sh),
-        w: sw, h: sh, area: b.area * 0.3, sub: true, cls: classify(b)
-      });
+/* ---------- temporal tracker: stable boxes, stable labels ---------- */
+const SMOOTH = 0.35;          // exponential smoothing per detection frame
+const CONFIRM_HITS = 4;       // detections needed before a box shows
+const MAX_MISSES = 10;        // missed detections survived before removal
+const MAX_TRACKS = 28, MAX_SHOWN = 18;
+let tracks = [], nextTrackId = 1;
+
+function classifyAvg(tr) {
+  const aspect = tr.avgH / Math.max(tr.avgW, 0.001);
+  if (tr.avgArea > 55 && tr.avgH > 0.09 && aspect > 0.42) return 'human';
+  if (tr.avgArea > 80 && aspect <= 0.85 && tr.y < 0.72) return aspect < 0.45 ? 'vehicle' : 'animal';
+  if (tr.y > 0.46 && aspect < 0.55) return 'ground';
+  if (tr.y <= 0.46 && tr.avgArea > 30) return 'texture';
+  if (tr.avgArea < 26) return 'object';
+  return 'unknown';
+}
+
+function iou(a, b) {
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  const inter = ix * iy, union = a.w * a.h + b.w * b.h - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function updateTracks(dets) {
+  // greedy matching by IoU, then centroid distance
+  const pairs = [];
+  for (const tr of tracks) for (let di = 0; di < dets.length; di++) {
+    const d = dets[di];
+    const ov = iou(tr, d);
+    const dcx = (tr.x + tr.w / 2) - (d.x + d.w / 2);
+    const dcy = (tr.y + tr.h / 2) - (d.y + d.h / 2);
+    const dist = Math.hypot(dcx, dcy);
+    if (ov > 0.06 || dist < 0.09) pairs.push({ tr, di, score: ov * 2 - dist });
+  }
+  pairs.sort((a, b) => b.score - a.score);
+  const usedTr = new Set(), usedDet = new Set();
+  for (const p of pairs) {
+    if (usedTr.has(p.tr) || usedDet.has(p.di)) continue;
+    usedTr.add(p.tr); usedDet.add(p.di);
+    const tr = p.tr, d = dets[p.di];
+    const pcx = tr.x + tr.w / 2, pcy = tr.y + tr.h / 2;
+    // adaptive smoothing: calm when still, responsive when moving fast
+    const jump = Math.hypot((d.x + d.w / 2) - pcx, (d.y + d.h / 2) - pcy);
+    const a = Math.max(SMOOTH, Math.min(0.85, jump * 10));
+    tr.x += (d.x - tr.x) * a;
+    tr.y += (d.y - tr.y) * a;
+    const as = Math.max(a, 0.6);   // size adapts faster so boxes hug the subject
+    tr.w += (d.w - tr.w) * as;
+    tr.h += (d.h - tr.h) * as;
+    tr.vx = tr.vx * 0.6 + ((tr.x + tr.w / 2) - pcx) * 0.4;
+    tr.vy = tr.vy * 0.6 + ((tr.y + tr.h / 2) - pcy) * 0.4;
+    tr.avgArea += (d.area - tr.avgArea) * 0.25;
+    tr.avgW += (d.w - tr.avgW) * 0.25;
+    tr.avgH += (d.h - tr.avgH) * 0.25;
+    tr.hits++; tr.misses = 0;
+    if (!tr.cls && tr.hits >= CONFIRM_HITS) tr.cls = classifyAvg(tr);  // label fixed for life
+  }
+  for (const tr of tracks) {
+    if (usedTr.has(tr)) continue;
+    tr.misses++;
+    tr.x += tr.vx; tr.y += tr.vy;               // glide on last velocity
+    tr.vx *= 0.85; tr.vy *= 0.85;
+  }
+  tracks = tracks.filter(tr => tr.misses <= MAX_MISSES);
+  for (let di = 0; di < dets.length; di++) {
+    if (usedDet.has(di) || tracks.length >= MAX_TRACKS) continue;
+    const d = dets[di];
+    tracks.push({ id: nextTrackId++, x: d.x, y: d.y, w: d.w, h: d.h,
+      vx: 0, vy: 0, hits: 1, misses: 0, cls: null,
+      avgArea: d.area, avgW: d.w, avgH: d.h });
+  }
+  // confirmed tracks only, largest first, capped
+  const shown = tracks.filter(tr => tr.hits >= CONFIRM_HITS)
+    .sort((a, b) => b.avgArea - a.avgArea).slice(0, MAX_SHOWN);
+  const out = shown.map(tr => ({ x: tr.x, y: tr.y, w: tr.w, h: tr.h,
+    cls: tr.cls || 'unknown',
+    alpha: Math.max(0.75, Math.min(1, 1 - tr.misses / (MAX_MISSES + 4))) }));
+  // steady sub-box cluster on the largest subject only, fixed layout per track
+  if (shown.length && shown[0].avgArea > 90) {
+    const tr = shown[0];
+    for (let k = 0; k < 5; k++) {
+      const r1 = hash2(tr.id * 31, k * 3 + 1), r2 = hash2(tr.id * 31, k * 3 + 2), r3 = hash2(tr.id * 31, k * 3 + 3);
+      const sw = tr.w * (0.26 + r3 * 0.34), sh = tr.h * (0.22 + r1 * 0.32);
+      out.push({ x: tr.x + r1 * Math.max(0, tr.w - sw), y: tr.y + r2 * Math.max(0, tr.h - sh),
+        w: sw, h: sh, cls: tr.cls || 'unknown', alpha: 0.85, sub: true });
     }
   }
   return out;
-}
-
-function classify(b) {
-  if (b.cls) return b.cls;
-  const aspect = b.h / Math.max(b.w, 0.001);
-  const pick = arr => arr[Math.floor(hash2(Math.floor(b.x*997), Math.floor(b.y*613)) * arr.length) % arr.length];
-  // tall, substantial moving blob: a person (the demo figure lands here)
-  if (b.area > 55 && b.h > 0.09 && aspect > 0.42) return 'human';
-  // wide, low, substantial: animal or vehicle
-  if (b.area > 80 && aspect <= 0.85 && b.y < 0.72) return pick(['animal', 'vehicle']);
-  // low wide patches in the lower frame: ground texture
-  if (b.y > 0.46 && aspect < 0.55) return pick(['ground', 'snow', 'texture', 'ground']);
-  // upper-frame static texture
-  if (b.y <= 0.46 && b.area > 30) return pick(['wall', 'texture', 'unknown']);
-  if (b.area < 26) return pick(['object', 'object', 'unknown']);
-  return pick(['unknown', 'object', 'texture']);
-}
-function labelFor(b, t) {
-  let cls = classify(b);
-  // occasional flicker to unknown, machine-vision feel
-  const cell = Math.floor(b.x * 26) * 131 + Math.floor(b.y * 26) * 17;
-  if (cls !== 'human' && hash2(cell, Math.floor(t / 1100)) < 0.07) cls = 'unknown';
-  return cls;
 }
 
 /* ---------- HUD ---------- */
@@ -375,7 +452,7 @@ function render(t) {
     } else {
       cc.drawImage(source, r.x / w * 320, r.y / h * cropCv.height, r.w / w * 320, r.h / h * cropCv.height);
     }
-    state.boxes = expandBoxes(detect(cropCv, cropCv.width, cropCv.height), t);
+    state.boxes = updateTracks(detect(cropCv, cropCv.width, cropCv.height));
   }
 
   // tracking overlay: thin white rectangles + four-digit labels
@@ -384,16 +461,14 @@ function render(t) {
   const labelPx = Math.max(7, Math.min(12, W * 0.026)) * DPR;
   ctx.font = labelPx + 'px "Courier New",monospace';
   for (const b of state.boxes) {
-    const jx = (hash2(b.x * 500 | 0, state.frame >> 2) - 0.5) * 2 * DPR;
-    const jy = (hash2(b.y * 500 | 0, state.frame >> 2) - 0.5) * 2 * DPR;
-    const x = b.x * w + jx, y = b.y * h + jy, bw = b.w * w, bh = b.h * h;
-    const flicker = 0.55 + hash2((b.x * 300 | 0) + (b.y * 300 | 0), state.frame >> 3) * 0.45;
+    const x = b.x * w, y = b.y * h, bw = b.w * w, bh = b.h * h;
+    const flicker = b.alpha != null ? b.alpha : 0.92;
     ctx.strokeStyle = 'rgba(255,255,255,' + flicker.toFixed(2) + ')';
     ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = 2 * DPR;
     ctx.strokeRect(x, y, bw, bh);
     if (state.labels && bw > labelPx * 2.2) {
       ctx.fillStyle = 'rgba(255,255,255,' + flicker.toFixed(2) + ')';
-      ctx.fillText(labelFor(b, t), x + 2 * DPR, y - 3 * DPR > labelPx ? y - 3 * DPR : y + labelPx + 2 * DPR);
+      ctx.fillText(b.cls || 'unknown', x + 2 * DPR, y - 3 * DPR > labelPx ? y - 3 * DPR : y + labelPx + 2 * DPR);
     }
   }
   ctx.restore();
