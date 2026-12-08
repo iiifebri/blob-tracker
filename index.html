@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Blob Tracker Camera</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{width:100%;height:100%;overflow:hidden;background:#aebfc6;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+  #stage{position:fixed;inset:0}
+  canvas{display:block;width:100%;height:100%}
+  #startWrap{position:fixed;left:0;right:0;bottom:12%;display:flex;flex-direction:column;align-items:center;gap:14px;z-index:5;pointer-events:none;padding:0 28px}
+  #startBtn{pointer-events:auto;border:0;cursor:pointer;background:rgba(10,14,18,.92);color:#fff;font-size:19px;font-weight:600;padding:17px 38px;border-radius:999px;box-shadow:0 12px 34px rgba(0,0,0,.28)}
+  #startBtn:active{transform:scale(.97)}
+  #startNote{color:rgba(20,30,38,.78);font-size:15px;line-height:1.45;text-align:center;max-width:340px;text-shadow:0 1px 8px rgba(255,255,255,.55)}
+  #handle{position:fixed;left:50%;bottom:10px;transform:translateX(-50%);width:150px;height:26px;z-index:8;cursor:pointer;background:transparent;border:0}
+  #handle::after{content:"";position:absolute;left:50%;top:10px;transform:translateX(-50%);width:64px;height:5px;border-radius:99px;background:rgba(255,255,255,.85);box-shadow:0 1px 6px rgba(0,0,0,.35)}
+  #panel{position:fixed;left:50%;bottom:12px;transform:translate(-50%,calc(100% + 24px));width:min(430px,calc(100% - 20px));z-index:9;
+    background:rgba(246,248,250,.55);backdrop-filter:blur(26px) saturate(170%);-webkit-backdrop-filter:blur(26px) saturate(170%);
+    border:1px solid rgba(255,255,255,.65);border-radius:36px;padding:14px 22px 24px;color:#14202a;
+    box-shadow:0 24px 60px rgba(10,20,30,.30);transition:transform .45s cubic-bezier(.32,.72,.24,1)}
+  #panel.open{transform:translate(-50%,0)}
+  .grab{width:44px;height:5px;border-radius:99px;background:rgba(20,32,42,.28);margin:0 auto 16px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:9px 0}
+  .row label{font-size:15px;font-weight:600}
+  .row .val{font-size:13px;color:rgba(20,32,42,.62);min-width:38px;text-align:right;font-variant-numeric:tabular-nums}
+  input[type=range]{flex:1;accent-color:#14202a;height:28px}
+  .switch{position:relative;width:52px;height:32px;flex:none}
+  .switch input{opacity:0;width:100%;height:100%;position:absolute;cursor:pointer;z-index:2;margin:0}
+  .track{position:absolute;inset:0;border-radius:99px;background:rgba(20,32,42,.22);transition:.25s}
+  .track::after{content:"";position:absolute;left:3px;top:3px;width:26px;height:26px;border-radius:50%;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.25);transition:.25s}
+  .switch input:checked + .track{background:#1d9e57}
+  .switch input:checked + .track::after{transform:translateX(20px)}
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+  .btns button{border:0;cursor:pointer;border-radius:18px;padding:14px 10px;font-size:15px;font-weight:600;background:rgba(255,255,255,.75);color:#14202a}
+  .btns button.primary{background:#14202a;color:#fff}
+  .btns button.rec{background:#c62f2f;color:#fff}
+  #toast{position:fixed;left:50%;top:9%;transform:translate(-50%,-16px);z-index:12;background:rgba(10,16,22,.9);color:#fff;
+    font-size:14px;line-height:1.4;padding:12px 18px;border-radius:16px;max-width:min(420px,88vw);text-align:center;opacity:0;pointer-events:none;transition:.3s}
+  #toast.show{opacity:1;transform:translate(-50%,0)}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+
+<div id="startWrap">
+  <button id="startBtn">Start Camera</button>
+  <div id="startNote">Demo mode is playing. Tap Start Camera to track objects on your live camera. The video stays untouched, only tracking boxes are added. Nothing leaves your device.</div>
+</div>
+
+<button id="handle" aria-label="Swipe up or click to open controls"></button>
+
+<div id="panel">
+  <div class="grab"></div>
+  <div class="row"><label>Sensitivity</label><input id="sens" type="range" min="0" max="100" value="55"><span class="val" id="sensVal">55</span></div>
+  <div class="row"><label>Box Density</label><input id="dens" type="range" min="0" max="100" value="60"><span class="val" id="densVal">60</span></div>
+  <div class="row"><label>Labels</label><span class="switch"><input id="labels" type="checkbox" checked><span class="track"></span></span></div>
+  <div class="btns">
+    <button id="captureBtn" class="primary">Capture Photo</button>
+    <button id="recordBtn">Record</button>
+    <button id="camBtn">Start Camera</button>
+    <button id="flipBtn">Flip Camera</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+<video id="vid" playsinline muted style="display:none"></video>
+
+<script>
+'use strict';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const vid = document.getElementById('vid');
+const $ = id => document.getElementById(id);
+
+const state = {
+  mode: 'demo',            // 'demo' | 'camera'
+  facing: 'environment',
+  stream: null,
+  sens: 55, dens: 60, labels: true,
+  recording: false, recorder: null, recChunks: [],
+  boxes: [], frame: 0,
+};
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+}
+window.addEventListener('resize', resize); resize();
+
+/* ---------- deterministic noise for the demo ground ---------- */
+function hash2(x, y) {
+  let h = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return h - Math.floor(h);
+}
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return hash2(xi, yi) * (1 - u) * (1 - v) + hash2(xi + 1, yi) * u * (1 - v) +
+         hash2(xi, yi + 1) * (1 - u) * v + hash2(xi + 1, yi + 1) * u * v;
+}
+
+/* ---------- demo scene: foggy snow plain + running figure ---------- */
+const demoCv = document.createElement('canvas');
+function drawDemo(t) {
+  const w = demoCv.width, h = demoCv.height;
+  const c = demoCv.getContext('2d');
+  const horizon = h * 0.42;
+  // sky: pale blue-gray fog
+  let g = c.createLinearGradient(0, 0, 0, horizon * 1.25);
+  g.addColorStop(0, '#9fb4c0'); g.addColorStop(0.65, '#c3d0d6'); g.addColorStop(1, '#dde4e6');
+  c.fillStyle = g; c.fillRect(0, 0, w, horizon + 2);
+  // distant fog band
+  g = c.createLinearGradient(0, horizon - h * 0.10, 0, horizon + h * 0.06);
+  g.addColorStop(0, 'rgba(232,238,240,0)'); g.addColorStop(0.55, 'rgba(232,238,240,.85)'); g.addColorStop(1, 'rgba(232,238,240,0)');
+  c.fillStyle = g; c.fillRect(0, horizon - h * 0.10, w, h * 0.16);
+  // ground
+  g = c.createLinearGradient(0, horizon, 0, h);
+  g.addColorStop(0, '#d8dee0'); g.addColorStop(0.35, '#c9d2d4'); g.addColorStop(1, '#aebabe');
+  c.fillStyle = g; c.fillRect(0, horizon, w, h - horizon);
+  // mottled snow patches (perspective rows scrolling slowly toward viewer)
+  const scroll = (t * 0.012) % 1;
+  for (let row = 0; row < 26; row++) {
+    const p = (row + scroll) / 26;                    // 0 horizon -> 1 bottom
+    const y = horizon + Math.pow(p, 1.9) * (h - horizon);
+    const cellH = 2 + p * p * h * 0.055;
+    const cols = 14;
+    for (let col = 0; col < cols; col++) {
+      const n = vnoise(col * 1.7 + row * 0.31, row * 2.3 - Math.floor(t * 0.012) * 2.3);
+      if (n < 0.52) continue;
+      const cellW = w / cols;
+      const shade = 150 + Math.floor(n * 80);
+      c.fillStyle = 'rgba(' + (shade - 18) + ',' + shade + ',' + (shade + 4) + ',' + (0.10 + p * 0.28) + ')';
+      c.beginPath();
+      c.ellipse((col + 0.5) * cellW + (n - 0.5) * cellW, y, cellW * (0.22 + n * 0.3), cellH * 0.5, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+  // sparse dark scrub flecks
+  for (let i = 0; i < 90; i++) {
+    const fx = hash2(i, 7), fy = hash2(i, 13);
+    const y = horizon + Math.pow(fy, 1.7) * (h - horizon);
+    const s = 1 + fy * fy * 7;
+    c.fillStyle = 'rgba(70,84,88,' + (0.25 + fy * 0.5) + ')';
+    c.fillRect(fx * w, y, s * 1.8, s * 0.7);
+  }
+
+  /* running hooded figure, away toward the horizon, looping */
+  const cycle = (t % 9000) / 9000;                   // 0 near -> 1 far
+  const ease = cycle;
+  const fx = w * (0.40 + ease * 0.20) + Math.sin(t * 0.004) * w * 0.008;
+  const fy = h * (0.62 - ease * 0.16);                // feet line rises
+  const fh = h * (0.205 - ease * 0.125);               // figure height shrinks
+  const run = t * 0.011;                              // stride phase
+  const bob = Math.abs(Math.sin(run)) * fh * 0.035;
+  const hipY = fy - fh * 0.46 - bob;
+  const shoY = fy - fh * 0.78 - bob;
+  const lean = fh * 0.10;
+  c.strokeStyle = '#232a2e'; c.fillStyle = '#232a2e'; c.lineCap = 'round';
+  // soft shadow
+  c.fillStyle = 'rgba(60,74,80,.30)';
+  c.beginPath(); c.ellipse(fx, fy + fh * 0.015, fh * 0.30, fh * 0.045, 0, 0, Math.PI * 2); c.fill();
+  c.fillStyle = '#232a2e';
+  // legs
+  c.lineWidth = fh * 0.085;
+  for (let s = 0; s < 2; s++) {
+    const ph = run + s * Math.PI;
+    const kneeX = fx + Math.sin(ph) * fh * 0.20, kneeY = hipY + fh * 0.24 - Math.max(0, Math.cos(ph)) * fh * 0.10;
+    const footX = fx + Math.sin(ph + 0.7) * fh * 0.30, footY = fy - Math.max(0, -Math.cos(ph)) * fh * 0.16;
+    c.beginPath(); c.moveTo(fx, hipY); c.lineTo(kneeX, kneeY); c.lineTo(footX, footY); c.stroke();
+  }
+  // coat body (trapezoid, flares at hem)
+  c.beginPath();
+  c.moveTo(fx + lean - fh * 0.13, shoY);
+  c.lineTo(fx + lean + fh * 0.13, shoY);
+  c.lineTo(fx + fh * 0.20, hipY + fh * 0.10);
+  c.lineTo(fx - fh * 0.20, hipY + fh * 0.10);
+  c.closePath(); c.fill();
+  // arms pumping, far arm holds a pole
+  c.lineWidth = fh * 0.07;
+  for (let s = 0; s < 2; s++) {
+    const ph = run + (s ? 0 : Math.PI);
+    const handX = fx + lean + (s ? fh * 0.20 : -fh * 0.17) + Math.sin(ph) * fh * 0.10;
+    const handY = shoY + fh * 0.30 + Math.cos(ph) * fh * 0.05;
+    c.beginPath(); c.moveTo(fx + lean, shoY + fh * 0.05);
+    c.lineTo(fx + lean + (s ? fh * 0.17 : -fh * 0.15), shoY + fh * 0.20);
+    c.lineTo(handX, handY); c.stroke();
+    if (s === 1) { // pole in right hand, trailing to the ground
+      c.lineWidth = Math.max(1.5, fh * 0.022); c.strokeStyle = '#3a4348';
+      c.beginPath(); c.moveTo(handX, handY - fh * 0.16); c.lineTo(handX + fh * 0.34, fy + fh * 0.02); c.stroke();
+      c.strokeStyle = '#232a2e'; c.lineWidth = fh * 0.07;
+    }
+  }
+  // hooded head
+  c.beginPath(); c.arc(fx + lean + fh * 0.02, shoY - fh * 0.085, fh * 0.105, 0, Math.PI * 2); c.fill();
+  c.beginPath(); // hood point trailing back
+  c.moveTo(fx + lean - fh * 0.02, shoY - fh * 0.19);
+  c.lineTo(fx + lean - fh * 0.17, shoY - fh * 0.05);
+  c.lineTo(fx + lean + fh * 0.05, shoY - fh * 0.02);
+  c.closePath(); c.fill();
+  // fog wash over everything, stronger near horizon
+  g = c.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, 'rgba(210,220,224,.28)'); g.addColorStop(0.42, 'rgba(220,228,230,.34)'); g.addColorStop(1, 'rgba(220,228,230,.05)');
+  c.fillStyle = g; c.fillRect(0, 0, w, h);
+}
+
+/* ---------- blob detection ---------- */
+const PW = 160;
+let PH = 90, bgModel = null, prevLum = null;
+const procCv = document.createElement('canvas');
+function detect(source, sw, sh) {
+  PH = Math.max(40, Math.round(PW * sh / sw));
+  if (procCv.width !== PW || procCv.height !== PH) {
+    procCv.width = PW; procCv.height = PH; bgModel = null; prevLum = null;
+  }
+  const pc = procCv.getContext('2d', { willReadFrequently: true });
+  pc.drawImage(source, 0, 0, PW, PH);
+  let data;
+  try { data = pc.getImageData(0, 0, PW, PH).data; } catch (e) { return []; }
+  const n = PW * PH;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i * 4;
+    lum[i] = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2];
+  }
+  if (!bgModel) { bgModel = Float32Array.from(lum); prevLum = Float32Array.from(lum); }
+  const sensT = 46 - state.sens * 0.36;               // diff threshold 46..10
+  const mask = new Uint8Array(n);
+  for (let y = 1; y < PH - 1; y++) {
+    for (let x = 1; x < PW - 1; x++) {
+      const i = y * PW + x;
+      const bgDiff = Math.abs(lum[i] - bgModel[i]);
+      const motion = Math.abs(lum[i] - prevLum[i]);
+      const edge = Math.abs(lum[i + 1] - lum[i - 1]) + Math.abs(lum[i + PW] - lum[i - PW]);
+      // moving / changed object pixels, plus strong texture edges lower in frame
+      if (bgDiff > sensT || motion > sensT * 0.8 ||
+          (edge > sensT * 1.9 && y > PH * 0.34)) mask[i] = 1;
+    }
+  }
+  // slow background adaptation (static scene fades out of the mask)
+  for (let i = 0; i < n; i++) bgModel[i] += (lum[i] - bgModel[i]) * 0.012;
+  prevLum = lum;
+
+  // connected components -> bounding boxes
+  const seen = new Uint8Array(n), stack = [];
+  const boxes = [];
+  const minArea = 6 - state.dens * 0.05;             // density lowers the floor
+  for (let s = 0; s < n; s++) {
+    if (!mask[s] || seen[s]) continue;
+    let minX = PW, maxX = 0, minY = PH, maxY = 0, area = 0;
+    stack.length = 0; stack.push(s); seen[s] = 1;
+    while (stack.length) {
+      const i = stack.pop(), x = i % PW, y = (i / PW) | 0;
+      area++;
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+      if (x > 0 && mask[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack.push(i - 1); }
+      if (x < PW - 1 && mask[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack.push(i + 1); }
+      if (y > 0 && mask[i - PW] && !seen[i - PW]) { seen[i - PW] = 1; stack.push(i - PW); }
+      if (y < PH - 1 && mask[i + PW] && !seen[i + PW]) { seen[i + PW] = 1; stack.push(i + PW); }
+    }
+    const bw = maxX - minX + 1, bh = maxY - minY + 1;
+    if (area >= minArea && bw >= 2 && bh >= 2 && bw < PW * 0.92 && bh < PH * 0.92) {
+      boxes.push({ x: minX / PW, y: minY / PH, w: bw / PW, h: bh / PH, area });
+    }
+  }
+  boxes.sort((a, b) => b.area - a.area);
+  const cap = Math.round(14 + state.dens * 0.75);    // 14..89 boxes
+  return boxes.slice(0, cap);
+}
+
+/* split big blobs into clustered sub-boxes, like the reference */
+function expandBoxes(boxes, t) {
+  const out = [];
+  for (const b of boxes) {
+    out.push(b);
+    const sub = b.area > 260 ? 9 : b.area > 120 ? 7 : b.area > 45 ? 4 : b.area > 18 ? 2 : 0;
+    const seed = Math.floor(b.x * 997 + b.y * 613);
+    for (let k = 0; k < sub; k++) {
+      const r1 = hash2(seed, k * 3 + 1), r2 = hash2(seed, k * 3 + 2), r3 = hash2(seed, k * 3 + 3);
+      // sub-boxes flicker in and out on a slow cycle
+      if (hash2(seed + k, Math.floor(t / 420)) < 0.22) continue;
+      const sw = b.w * (0.22 + r3 * 0.4), sh = b.h * (0.18 + r1 * 0.38);
+      out.push({
+        x: b.x + r1 * Math.max(0, b.w - sw), y: b.y + r2 * Math.max(0, b.h - sh),
+        w: sw, h: sh, area: b.area * 0.3, sub: true, cls: classify(b)
+      });
+    }
+  }
+  return out;
+}
+
+function classify(b) {
+  if (b.cls) return b.cls;
+  const aspect = b.h / Math.max(b.w, 0.001);
+  const pick = arr => arr[Math.floor(hash2(Math.floor(b.x*997), Math.floor(b.y*613)) * arr.length) % arr.length];
+  // tall, substantial moving blob: a person (the demo figure lands here)
+  if (b.area > 55 && b.h > 0.09 && aspect > 0.42) return 'human';
+  // wide, low, substantial: animal or vehicle
+  if (b.area > 80 && aspect <= 0.85 && b.y < 0.72) return pick(['animal', 'vehicle']);
+  // low wide patches in the lower frame: ground texture
+  if (b.y > 0.46 && aspect < 0.55) return pick(['ground', 'snow', 'texture', 'ground']);
+  // upper-frame static texture
+  if (b.y <= 0.46 && b.area > 30) return pick(['wall', 'texture', 'unknown']);
+  if (b.area < 26) return pick(['object', 'object', 'unknown']);
+  return pick(['unknown', 'object', 'texture']);
+}
+function labelFor(b, t) {
+  let cls = classify(b);
+  // occasional flicker to unknown, machine-vision feel
+  const cell = Math.floor(b.x * 26) * 131 + Math.floor(b.y * 26) * 17;
+  if (cls !== 'human' && hash2(cell, Math.floor(t / 1100)) < 0.07) cls = 'unknown';
+  return cls;
+}
+
+/* ---------- HUD ---------- */
+function drawHud(c, w, h) {
+  const minCss = Math.min(W, H);
+  const hudCss = Math.max(4.2, Math.min(12, 12 * Math.pow(minCss / 720, 1.5)));
+  const px = hudCss * (w / W);
+  const mx = px * 2.0, my = px * 2.3, lh = px * 1.55;
+  const date = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }).toUpperCase();
+  const left = ['PROJECT: CREACK 002', 'DATE: ' + date, 'SUBJECT: BLOB TRACKER', 'RENDER: LIVE FX'];
+  const right = ['GROWN FROM LETTERS', state.mode === 'camera' ? 'LIVE CAMERA' : 'DEMO MODE', 'MADE OF CODE', 'TRACKING'];
+  c.save();
+  c.font = px + 'px "Courier New",monospace';
+  c.shadowColor = 'rgba(0,0,0,.45)'; c.shadowBlur = px * 0.35;
+  c.fillStyle = 'rgba(255,255,255,.92)';
+  c.textAlign = 'left';
+  left.forEach((s, i) => c.fillText(s, mx, my + i * lh));
+  c.textAlign = 'right';
+  right.forEach((s, i) => c.fillText(s, w - mx, my + i * lh));
+  c.restore();
+}
+
+/* ---------- main render ---------- */
+function coverRect(sw, sh, w, h) {
+  const scale = Math.max(w / sw, h / sh);
+  const dw = sw * scale, dh = sh * scale;
+  return { x: (w - dw) / 2, y: (h - dh) / 2, w: dw, h: dh };
+}
+
+function render(t) {
+  state.frame++;
+  const w = cv.width, h = cv.height;
+  let source, sw, sh;
+  if (state.mode === 'camera' && vid.readyState >= 2 && vid.videoWidth) {
+    source = vid; sw = vid.videoWidth; sh = vid.videoHeight;
+  } else {
+    const dw = W >= H ? 960 : 540, dh = W >= H ? 540 : 960;
+    if (demoCv.width !== dw || demoCv.height !== dh) { demoCv.width = dw; demoCv.height = dh; bgModel = null; }
+    drawDemo(t);
+    source = demoCv; sw = demoCv.width; sh = demoCv.height;
+  }
+  const r = coverRect(sw, sh, w, h);
+  ctx.save();
+  if (state.mode === 'camera' && state.facing === 'user') {
+    ctx.translate(w, 0); ctx.scale(-1, 1);
+  }
+  ctx.drawImage(source, r.x, r.y, r.w, r.h);          // video untouched
+  ctx.restore();
+
+  // detect every other frame, keep boxes between runs
+  if (state.frame % 2 === 0) {
+    // detection runs on the cover-cropped view so boxes line up with screen
+    const cropCv = render._crop || (render._crop = document.createElement('canvas'));
+    cropCv.width = 320; cropCv.height = Math.max(40, Math.round(320 * h / w));
+    const cc = cropCv.getContext('2d');
+    if (state.mode === 'camera' && state.facing === 'user') {
+      cc.save(); cc.translate(320, 0); cc.scale(-1, 1);
+      cc.drawImage(source, r.x / w * 320, r.y / h * cropCv.height, r.w / w * 320, r.h / h * cropCv.height);
+      cc.restore();
+    } else {
+      cc.drawImage(source, r.x / w * 320, r.y / h * cropCv.height, r.w / w * 320, r.h / h * cropCv.height);
+    }
+    state.boxes = expandBoxes(detect(cropCv, cropCv.width, cropCv.height), t);
+  }
+
+  // tracking overlay: thin white rectangles + four-digit labels
+  ctx.save();
+  ctx.lineWidth = Math.max(1, DPR * 0.9);
+  const labelPx = Math.max(7, Math.min(12, W * 0.026)) * DPR;
+  ctx.font = labelPx + 'px "Courier New",monospace';
+  for (const b of state.boxes) {
+    const jx = (hash2(b.x * 500 | 0, state.frame >> 2) - 0.5) * 2 * DPR;
+    const jy = (hash2(b.y * 500 | 0, state.frame >> 2) - 0.5) * 2 * DPR;
+    const x = b.x * w + jx, y = b.y * h + jy, bw = b.w * w, bh = b.h * h;
+    const flicker = 0.55 + hash2((b.x * 300 | 0) + (b.y * 300 | 0), state.frame >> 3) * 0.45;
+    ctx.strokeStyle = 'rgba(255,255,255,' + flicker.toFixed(2) + ')';
+    ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = 2 * DPR;
+    ctx.strokeRect(x, y, bw, bh);
+    if (state.labels && bw > labelPx * 2.2) {
+      ctx.fillStyle = 'rgba(255,255,255,' + flicker.toFixed(2) + ')';
+      ctx.fillText(labelFor(b, t), x + 2 * DPR, y - 3 * DPR > labelPx ? y - 3 * DPR : y + labelPx + 2 * DPR);
+    }
+  }
+  ctx.restore();
+
+  drawHud(ctx, w, h);
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+
+/* ---------- camera ---------- */
+let toastTimer = 0;
+function toast(msg) {
+  const el = $('toast'); el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
+}
+async function startCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('Camera needs HTTPS and a modern browser. Demo mode keeps playing.');
+    return;
+  }
+  try {
+    if (state.stream) state.stream.getTracks().forEach(tr => tr.stop());
+    state.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: state.facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    vid.srcObject = state.stream;
+    await vid.play();
+    state.mode = 'camera'; bgModel = null;
+    $('startWrap').style.display = 'none';
+    $('camBtn').textContent = 'Camera On';
+    toast('Live camera. Only tracking boxes are added, the video is untouched.');
+  } catch (e) {
+    toast('Camera permission denied or unavailable. Demo mode keeps playing.');
+  }
+}
+$('startBtn').addEventListener('click', startCamera);
+$('camBtn').addEventListener('click', startCamera);
+$('flipBtn').addEventListener('click', () => {
+  state.facing = state.facing === 'environment' ? 'user' : 'environment';
+  if (state.mode === 'camera') startCamera();
+  else toast('Camera will use the ' + (state.facing === 'user' ? 'front' : 'back') + ' camera.');
+});
+
+/* ---------- capture / record ---------- */
+function isIOS() {
+  return /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+async function saveBlob(blob, filename) {
+  const file = new File([blob], filename, { type: blob.type });
+  if (isIOS() && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+$('captureBtn').addEventListener('click', () => {
+  cv.toBlob(b => { if (b) saveBlob(b, 'blob-tracker.png'); }, 'image/png');
+});
+$('recordBtn').addEventListener('click', () => {
+  const btn = $('recordBtn');
+  if (state.recording) { state.recorder.stop(); return; }
+  if (!window.MediaRecorder || !cv.captureStream) { toast('Recording is not supported in this browser.'); return; }
+  const mime = ['video/mp4', 'video/webm;codecs=vp9', 'video/webm']
+    .find(m => MediaRecorder.isTypeSupported(m)) || '';
+  state.recChunks = [];
+  state.recorder = new MediaRecorder(cv.captureStream(30), mime ? { mimeType: mime } : undefined);
+  state.recorder.ondataavailable = e => { if (e.data.size) state.recChunks.push(e.data); };
+  state.recorder.onstop = () => {
+    state.recording = false; btn.textContent = 'Record'; btn.classList.remove('rec');
+    const type = state.recorder.mimeType || 'video/webm';
+    const ext = type.includes('mp4') ? 'mp4' : 'webm';
+    saveBlob(new Blob(state.recChunks, { type }), 'blob-tracker.' + ext);
+  };
+  state.recorder.start();
+  state.recording = true; btn.textContent = 'Stop'; btn.classList.add('rec');
+});
+
+/* ---------- panel + controls ---------- */
+const panel = $('panel');
+let touchY = null;
+$('handle').addEventListener('click', () => panel.classList.toggle('open'));
+document.addEventListener('touchstart', e => { touchY = e.touches[0].clientY; }, { passive: true });
+document.addEventListener('touchend', e => {
+  if (touchY === null) return;
+  const dy = e.changedTouches[0].clientY - touchY;
+  const nearBottom = touchY > window.innerHeight * 0.72;
+  if (dy < -42 && nearBottom) panel.classList.add('open');
+  if (dy > 42 && panel.classList.contains('open')) panel.classList.remove('open');
+  touchY = null;
+}, { passive: true });
+$('sens').addEventListener('input', e => { state.sens = +e.target.value; $('sensVal').textContent = e.target.value; });
+$('dens').addEventListener('input', e => { state.dens = +e.target.value; $('densVal').textContent = e.target.value; });
+$('labels').addEventListener('change', e => { state.labels = e.target.checked; });
+</script>
+</body>
+</html>
